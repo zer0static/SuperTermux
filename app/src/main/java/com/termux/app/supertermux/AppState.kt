@@ -199,6 +199,11 @@ object AppState {
         service = svc
     }
 
+    fun onServiceDisconnected() {
+        service = null
+        bootstrapReady = false
+    }
+
     fun adoptExistingSessions(svc: TermuxService) {
         val existing = svc.termuxSessions
         if (existing.isEmpty()) return

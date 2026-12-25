@@ -19,8 +19,10 @@
         <intent
             android:action="android.intent.action.RUN"
             android:targetPackage="com.termux"
-            android:targetClass="com.termux.app.TermuxActivity"
-            android:name="android.shortcut.conversation"/>
+            android:targetClass="com.termux.app.SuperTermuxActivity"
+            android:name="android.shortcut.conversation">
+            <extra android:name="com.termux.supertermux.extra.OPEN_TERMINAL" android:value="true"/>
+        </intent>
     </shortcut>
 
     <shortcut
@@ -32,9 +34,10 @@
         <intent
             android:action="android.intent.action.RUN"
             android:targetPackage="com.termux"
-            android:targetClass="com.termux.app.TermuxActivity"
+            android:targetClass="com.termux.app.SuperTermuxActivity"
             android:name="android.shortcut.conversation">
             <extra android:name="com.termux.app.failsafe_session" android:value="true"/>
+            <extra android:name="com.termux.supertermux.extra.OPEN_TERMINAL" android:value="true"/>
         </intent>
     </shortcut>
 

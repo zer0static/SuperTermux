@@ -2,6 +2,7 @@ package com.termux.app
 
 import android.Manifest
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
@@ -27,7 +28,6 @@ import com.termux.shared.view.KeyboardUtils
  */
 class SuperTermuxActivity : ComponentActivity(), ServiceConnection {
 
-    private var mTermuxService: TermuxService? = null
     private var mBound = false
 
     private val notificationPermission =
@@ -80,7 +80,6 @@ class SuperTermuxActivity : ComponentActivity(), ServiceConnection {
 
     override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
         val service = (binder as? TermuxService.LocalBinder)?.service ?: return
-        mTermuxService = service
         AppState.onServiceReady(service)
 
         if (!service.termuxSessions.isEmpty()) {
@@ -94,8 +93,7 @@ class SuperTermuxActivity : ComponentActivity(), ServiceConnection {
     }
 
     override fun onServiceDisconnected(name: ComponentName?) {
-        mTermuxService = null
-        AppState.service = null
+        AppState.onServiceDisconnected()
     }
 
     override fun onResume() {
@@ -118,6 +116,7 @@ class SuperTermuxActivity : ComponentActivity(), ServiceConnection {
 
     override fun onDestroy() {
         AppState.activeTerminalView = null
+        AppState.storageRequestHandler = null
         if (mBound) {
             try {
                 unbindService(this)
@@ -126,22 +125,35 @@ class SuperTermuxActivity : ComponentActivity(), ServiceConnection {
             }
             mBound = false
         }
-        mTermuxService = null
         super.onDestroy()
     }
 
     private fun requestStoragePermission(isPermissionCallback: Boolean) {
-        val requestCode = PermissionUtils.REQUEST_GRANT_STORAGE_PERMISSION
-        if (PermissionUtils.checkAndRequestLegacyOrManageExternalStoragePermission(
+        Thread {
+            // Do not request the permission again when this is just the result callback.
+            val requestCode = if (isPermissionCallback) -1 else PermissionUtils.REQUEST_GRANT_STORAGE_PERMISSION
+            val granted = PermissionUtils.checkAndRequestLegacyOrManageExternalStoragePermission(
                 this, requestCode, !isPermissionCallback,
             )
-        ) {
-            if (isPermissionCallback) {
-                Toast.makeText(this, "Storage access granted", Toast.LENGTH_SHORT).show()
+            if (granted) {
+                if (isPermissionCallback) {
+                    runOnUiThread {
+                        Toast.makeText(this, "Storage access granted", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                TermuxInstaller.setupStorageSymlinks(this)
+            } else if (!isPermissionCallback) {
+                runOnUiThread {
+                    Toast.makeText(this, "Storage access is needed to share files with Termux", Toast.LENGTH_LONG).show()
+                }
             }
-            TermuxInstaller.setupStorageSymlinks(this)
-        } else if (!isPermissionCallback) {
-            Toast.makeText(this, "Storage access is needed to share files with Termux", Toast.LENGTH_LONG).show()
+        }.start()
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PermissionUtils.REQUEST_GRANT_STORAGE_PERMISSION) {
+            requestStoragePermission(true)
         }
     }
 
@@ -168,8 +180,14 @@ class SuperTermuxActivity : ComponentActivity(), ServiceConnection {
     companion object {
         const val EXTRA_OPEN_TERMINAL = "com.termux.supertermux.extra.OPEN_TERMINAL"
 
+        fun newInstance(context: Context): Intent {
+            return Intent(context, SuperTermuxActivity::class.java)
+                .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .putExtra(EXTRA_OPEN_TERMINAL, true)
+        }
+
         fun toggleSoftKeyboard(activity: SuperTermuxActivity) {
-            val view = AppState.activeTerminalView ?: return
+            if (AppState.activeTerminalView == null) return
             KeyboardUtils.toggleSoftKeyboard(activity)
         }
     }
