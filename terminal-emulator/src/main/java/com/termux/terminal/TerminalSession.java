@@ -12,6 +12,7 @@ import java.io.FileDescriptor;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
@@ -79,6 +80,30 @@ public final class TerminalSession extends TerminalOutput {
     private final String[] mEnv;
     private final Integer mTranscriptRows;
 
+    /** Optional non-PTY backend used by remote sessions that reuse the terminal emulator. */
+    public interface ExternalSessionClient {
+        void onWrite(byte[] data, int offset, int count);
+        void onResize(int columns, int rows, int cellWidthPixels, int cellHeightPixels);
+        void onClose();
+    }
+
+    /** Optional filter that can rewrite or suppress input before it is sent to the process. */
+    public interface InputInterceptor {
+        byte[] filterInput(byte[] data, int offset, int count);
+    }
+
+    /** Optional listener notified on the main thread whenever the session produces output. */
+    public interface OutputListener {
+        void onOutput(byte[] data, int offset, int count);
+    }
+
+    private final boolean mExternalMode;
+    private ExternalSessionClient mExternalClient;
+    private volatile boolean mExternalRunning;
+    private InputInterceptor mInputInterceptor;
+    private OutputListener mOutputListener;
+    private final ByteArrayOutputStream mPendingExternalOutput = new ByteArrayOutputStream();
+
 
     private static final String LOG_TAG = "TerminalSession";
 
@@ -89,6 +114,46 @@ public final class TerminalSession extends TerminalOutput {
         this.mEnv = env;
         this.mTranscriptRows = transcriptRows;
         this.mClient = client;
+        this.mExternalMode = false;
+    }
+
+    /** Creates a session backed by an external transport (for example an SSH channel) instead of a PTY. */
+    public TerminalSession(String sessionName, Integer transcriptRows, TerminalSessionClient client, ExternalSessionClient externalClient) {
+        this.mShellPath = null;
+        this.mCwd = null;
+        this.mArgs = null;
+        this.mEnv = null;
+        this.mTranscriptRows = transcriptRows;
+        this.mClient = client;
+        this.mExternalClient = externalClient;
+        this.mExternalMode = true;
+        this.mExternalRunning = true;
+        this.mSessionName = sessionName;
+    }
+
+    public void setExternalSessionClient(ExternalSessionClient externalClient) {
+        mExternalClient = externalClient;
+    }
+
+    public void setInputInterceptor(InputInterceptor interceptor) {
+        mInputInterceptor = interceptor;
+    }
+
+    public void setOutputListener(OutputListener listener) {
+        mOutputListener = listener;
+    }
+
+    public void setExternalRunning(boolean running) {
+        mExternalRunning = running;
+    }
+
+    /** Queues output produced by an external transport; can be called from any thread. */
+    public void appendOutput(byte[] buffer, int offset, int count) {
+        if (count <= 0) return;
+        if (!mProcessToTerminalIOQueue.write(buffer, offset, count)) return;
+        if (mNewInputMessagePending.compareAndSet(false, true) && !mMainThreadHandler.sendEmptyMessage(MSG_NEW_INPUT)) {
+            mNewInputMessagePending.set(false);
+        }
     }
 
     /**
@@ -104,7 +169,21 @@ public final class TerminalSession extends TerminalOutput {
 
     /** Inform the attached pty of the new size and reflow or initialize the emulator. */
     public void updateSize(int columns, int rows, int cellWidthPixels, int cellHeightPixels) {
-        if (mEmulator == null) {
+        if (mExternalMode) {
+            if (mExternalClient != null) mExternalClient.onResize(columns, rows, cellWidthPixels, cellHeightPixels);
+            if (mEmulator == null) {
+                mEmulator = new TerminalEmulator(this, columns, rows, cellWidthPixels, cellHeightPixels, mTranscriptRows, mClient);
+                mExternalRunning = true;
+                if (mPendingExternalOutput.size() > 0) {
+                    byte[] pending = mPendingExternalOutput.toByteArray();
+                    mPendingExternalOutput.reset();
+                    mEmulator.append(pending, pending.length);
+                    notifyScreenUpdate();
+                }
+            } else {
+                mEmulator.resize(columns, rows, cellWidthPixels, cellHeightPixels);
+            }
+        } else if (mEmulator == null) {
             initializeEmulator(columns, rows, cellWidthPixels, cellHeightPixels);
         } else {
             JNI.setPtyWindowSize(mTerminalFileDescriptor, rows, columns, cellWidthPixels, cellHeightPixels);
@@ -186,7 +265,23 @@ public final class TerminalSession extends TerminalOutput {
     /** Write data to the shell process. */
     @Override
     public void write(byte[] data, int offset, int count) {
+        if (mExternalMode) {
+            if (mExternalClient != null) mExternalClient.onWrite(data, offset, count);
+            return;
+        }
+        if (mInputInterceptor != null) {
+            byte[] filtered = mInputInterceptor.filterInput(data, offset, count);
+            if (filtered != null) {
+                if (filtered.length > 0 && mShellPid > 0) mTerminalToProcessIOQueue.write(filtered, 0, filtered.length);
+                return;
+            }
+        }
         if (mShellPid > 0) mTerminalToProcessIOQueue.write(data, offset, count);
+    }
+
+    /** Write data straight to the PTY without passing through the input interceptor. */
+    public void writeIgnoringInterceptor(byte[] data, int offset, int count) {
+        if (!mExternalMode && mShellPid > 0) mTerminalToProcessIOQueue.write(data, offset, count);
     }
 
     /** Write the Unicode code point to the terminal encoded in UTF-8. */
@@ -241,8 +336,19 @@ public final class TerminalSession extends TerminalOutput {
         notifyScreenUpdate();
     }
 
+    /** Finish an external session as if its transport process had exited. */
+    public void finishExternalSession(int exitCode) {
+        if (!mExternalMode) return;
+        mMainThreadHandler.sendMessage(mMainThreadHandler.obtainMessage(MSG_PROCESS_EXITED, exitCode));
+    }
+
     /** Finish this terminal session by sending SIGKILL to the shell. */
     public void finishIfRunning() {
+        if (mExternalMode) {
+            if (mExternalClient != null) mExternalClient.onClose();
+            else finishExternalSession(0);
+            return;
+        }
         if (isRunning()) {
             try {
                 Os.kill(mShellPid, OsConstants.SIGKILL);
@@ -259,10 +365,13 @@ public final class TerminalSession extends TerminalOutput {
             mShellExitStatus = exitStatus;
         }
 
+        if (mExternalMode) {
+            mExternalRunning = false;
+        }
         // Stop the reader and writer threads, and close the I/O streams
         mTerminalToProcessIOQueue.close();
         mProcessToTerminalIOQueue.close();
-        JNI.close(mTerminalFileDescriptor);
+        if (!mExternalMode) JNI.close(mTerminalFileDescriptor);
     }
 
     @Override
@@ -271,7 +380,7 @@ public final class TerminalSession extends TerminalOutput {
     }
 
     public synchronized boolean isRunning() {
-        return mShellPid != -1;
+        return mExternalMode ? mExternalRunning : mShellPid != -1;
     }
 
     /** Only valid if not {@link #isRunning()}. */
@@ -356,8 +465,13 @@ public final class TerminalSession extends TerminalOutput {
 
             int bytesRead = mProcessToTerminalIOQueue.read(mReceiveBuffer, false);
             if (bytesRead > 0) {
-                mEmulator.append(mReceiveBuffer, bytesRead);
-                notifyScreenUpdate();
+                if (mOutputListener != null) mOutputListener.onOutput(mReceiveBuffer, 0, bytesRead);
+                if (mEmulator != null) {
+                    mEmulator.append(mReceiveBuffer, bytesRead);
+                    notifyScreenUpdate();
+                } else if (mExternalMode) {
+                    mPendingExternalOutput.write(mReceiveBuffer, 0, bytesRead);
+                }
             }
 
             if (msg.what == MSG_PROCESS_EXITED) {
@@ -375,8 +489,12 @@ public final class TerminalSession extends TerminalOutput {
                 exitDescription += " - press Enter]";
 
                 byte[] bytesToWrite = exitDescription.getBytes(StandardCharsets.UTF_8);
-                mEmulator.append(bytesToWrite, bytesToWrite.length);
-                notifyScreenUpdate();
+                if (mEmulator != null) {
+                    mEmulator.append(bytesToWrite, bytesToWrite.length);
+                    notifyScreenUpdate();
+                } else if (mExternalMode) {
+                    mPendingExternalOutput.write(bytesToWrite, 0, bytesToWrite.length);
+                }
 
                 mClient.onSessionFinished(TerminalSession.this);
             }
